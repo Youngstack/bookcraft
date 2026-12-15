@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+.pytest_cache/
+
+# Local config & credentials (NEVER commit!)
+config.yaml
+*.token.json
+stk_client.json
+.bookcraft/
+
+# Downloaded & processed books
+downloads/
+library/
+output/
+*.epub
+*.mobi
+*.azw3
+*.pdf

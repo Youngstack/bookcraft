@@ -1,0 +1,41 @@
+# BookCraft 配置文件示例
+# 复制为 ~/.config/bookcraft/config.yaml 或当前目录下的 config.yaml
+
+# 本地工作目录（下载、优化输出、凭证存储）
+data_dir: "~/.bookcraft"
+download_dir: "~/.bookcraft/downloads"
+output_dir: "~/.bookcraft/library"
+
+# Z-Library CLI 设置（推荐安装 heartleo/zlib: brew install heartleo/tap/zlib-cli）
+zlib:
+  binary: "zlib"
+  default_format: "epub"
+  default_count: 10
+
+# 元数据与高清封面抓取
+metadata:
+  # 抓取优先级：douban（中文书首选）, apple（高清封面极佳）, google, openlibrary
+  sources:
+    - douban
+    - apple
+    - google
+    - openlibrary
+  min_cover_width: 600
+  timeout_seconds: 15.0
+  # 可选：豆瓣 Cookie（仅当豆瓣触发反爬时填写）
+  douban_cookie: ""
+
+# EPUB 优化与排版
+optimizer:
+  # 默认模式: lossless（无损优化） 或 deep（深度中文精排 CSS）
+  default_mode: "lossless"
+  # 是否在本地安装了 Calibre 时自动调用 ebook-polish 做最终润色
+  use_calibre_polish: true
+  # 默认语言标签（当原书缺失 dc:language 时自动补全，防止 Kindle 拒收）
+  default_language: "zh-CN"
+
+# 亚马逊原生 Send to Kindle（基于 stkclient，非邮箱）
+kindle:
+  token_path: "~/.bookcraft/stk_client.json"
+  # 可选：默认推送的设备序列号列表（留空则在推送时列出或选全部设备）
+  default_devices: []
