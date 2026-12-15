@@ -1,4 +1,4 @@
-# BookCraft
+# 🪶 BookCraft
 
 跨平台个人电子书自动化工作流 CLI，为后续平滑迁移到 **NAS Docker 个人图书馆服务** 而设计。
 
