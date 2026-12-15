@@ -5,10 +5,13 @@
 ## 核心功能
 
 1. **Z-Library 搜书与下载**：集成 [heartleo/zlib](https://github.com/heartleo/zlib)，支持按书名、作者、ISBN 与格式（`epub` / `pdf` 等）精准筛选并下载。
-2. **电子书优化与美化（智能双模式）**：
-   * **元数据与高清封面**：自动聚合豆瓣、Apple Books、Google Books、Open Library，自动比对像素分辨率并嵌入**最高清 RGB JPEG 封面**（按 EPUB2 + EPUB3 双规范声明，确保 Kindle 锁屏与书架清晰显示封面）。
-   * **无损优化模式（默认 `lossless`）**：保留原书优秀排版，补全元数据、替换高清封面，并修复导致亚马逊 Send to Kindle 拒收或中文乱码的常见问题（UTF-8 XML 声明、`dc:language`、无压缩 `mimetype` 置顶打包）。
-   * **深度中文精排模式（`--deep`）**：针对烂排版书，注入中文精排 CSS（规范首行缩进、行距、章节标题层级、引用块、插图自适应，且不锁死 Kindle 字体和夜间模式）并清理冲突的内联字号/颜色样式。
+2. **电子书优化与美化（智能双模式，融合 Standard Ebooks 与中文精排规范）**：
+   * **元数据与高清封面**：自动聚合豆瓣、Apple Books（`1400x1400bb`）、Amazon（ISBN-10 原图直链）、Google Books、Open Library，按像素面积择优嵌入**高清 RGB JPEG 封面**，同时生成 **SVG 自适应全屏封面页**并按 EPUB2 + EPUB3 双规范声明。
+   * **无损优化模式（默认 `lossless`）**：保留原书优秀排版，补全元数据与高清封面，修复导致亚马逊 Send to Kindle 拒收或中文乱码的常见问题（UTF-8 XML 声明、`dc:language`、无压缩 `mimetype` 置顶打包）。
+   * **深度中文精排模式（`--deep`）**：针对粗排/烂排版书，自动执行：
+     * **字体层级精排 CSS**：正文不锁死字体（保留 Kindle 自由换字与夜间模式），标题优雅降级为黑体族，引用/诗词/图注降级为楷体族。
+     * **脏段落与标点自动清洗**：剥离段首多余全角空格 `\u3000`（防止与 `text-indent: 2em` 叠加成 4 格缩进）、移除空段落留白、清理 Word/WPS 导出的 `mso-*` 与冗余 `<span>`、规范中英文弯引号/破折号/省略号。
+     * **Kindle 原生弹窗脚注升级**：自动识别脚注锚点并补全 EPUB3 `epub:type="noteref"` / `epub:type="footnote"`，升级为 Kindle 点按弹窗注释。
 3. **亚马逊原生 Send to Kindle 推送（非邮箱）**：
    * 基于 [stkclient](https://github.com/maxdjohnson/stkclient) 实现 OAuth PKCE 登录 + 亚马逊 `stkservice` / S3 直传，无需配置 SMTP 邮箱和白名单，无邮箱附件大小限制，可指定推送到特定 Kindle 设备。
 

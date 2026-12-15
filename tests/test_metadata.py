@@ -7,8 +7,21 @@ from pathlib import Path
 
 from PIL import Image
 
-from bookcraft.metadata import MetadataFetcher, normalize_cover_to_jpeg
+from bookcraft.metadata import (
+    MetadataFetcher,
+    amazon_cover_urls_from_isbn,
+    isbn13_to_isbn10,
+    normalize_cover_to_jpeg,
+)
 from bookcraft.models import BookMetadata
+
+
+def test_isbn13_to_isbn10_and_amazon_covers() -> None:
+    assert isbn13_to_isbn10("978-7-208-17133-6") == "7208171335"
+    urls = amazon_cover_urls_from_isbn("9787208171336")
+    assert len(urls) == 2
+    assert "7208171335" in urls[0]
+    assert "amazon.com" in urls[0]
 
 
 def test_normalize_rgba_png_cover_to_rgb_jpeg() -> None:

@@ -11,7 +11,7 @@ from PIL import Image
 
 from bookcraft.config import OptimizerConfig
 from bookcraft.epub_optimizer import (
-    DC_NS,
+    EPUB_NS,
     OPF_NS,
     EpubOptimizer,
     read_epub_metadata,
@@ -20,7 +20,7 @@ from bookcraft.models import BookMetadata, CoverCandidate
 
 
 def _make_sample_epub(epub_path: Path) -> None:
-    """Create a minimal EPUB with typical Kindle issues (missing dc:language, missing XML decl, bad inline style)."""
+    """Create a minimal EPUB with typical Kindle & dirty-HTML issues."""
     container_xml = (
         '<?xml version="1.0" encoding="utf-8"?>'
         '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
@@ -38,13 +38,21 @@ def _make_sample_epub(epub_path: Path) -> None:
         "<manifest>"
         '<item id="ch1" href="Text/ch1.xhtml" media-type="application/xhtml+xml"/>'
         "</manifest>"
-        "<spine><itemref idref=\"ch1\"/></spine>"
+        '<spine><itemref idref="ch1"/></spine>'
         "</package>"
     )
     ch1_xhtml = (
         '<html xmlns="http://www.w3.org/1999/xhtml">'
         "<head><title>第一章</title></head>"
-        '<body><h1>第一章</h1><p style="font-size: 9px; color: #333; margin-top: 1em;">正文内容测试。</p></body>'
+        "<body>"
+        "<h1>第一章</h1>"
+        '<p style="font-size: 9px; color: #333; mso-line-height-rule: exactly; margin-top: 1em;">'
+        "\u3000\u3000<span>正文内容</span>---这里有\"直引号\"和省略号......"
+        '<sup><a href="#fn1">1</a></sup></p>'
+        "<p>   </p>"
+        "<p><br/></p>"
+        '<p id="fn1">这是第一条注释内容。</p>'
+        "</body>"
         "</html>"
     )
     with zipfile.ZipFile(epub_path, "w") as zf:
@@ -61,7 +69,7 @@ def _make_jpeg_bytes(width: int = 1200, height: int = 1800) -> bytes:
     return buf.getvalue()
 
 
-def test_lossless_mode_enriches_metadata_cover_and_fixes_kindle_compat(tmp_path: Path) -> None:
+def test_lossless_mode_enriches_metadata_svg_cover_and_fixes_kindle_compat(tmp_path: Path) -> None:
     src = tmp_path / "raw.epub"
     out = tmp_path / "lossless.epub"
     _make_sample_epub(src)
@@ -114,6 +122,13 @@ def test_lossless_mode_enriches_metadata_cover_and_fixes_kindle_compat(tmp_path:
         assert "cover-image" in (cover_item.get("properties") or "")
         assert "OEBPS/images/bookcraft_cover.jpg" in zf.namelist()
 
+        # Verify SVG fullscreen cover page is generated and placed first in spine
+        assert "OEBPS/bookcraft_cover.xhtml" in zf.namelist()
+        cover_page = zf.read("OEBPS/bookcraft_cover.xhtml").decode("utf-8")
+        assert 'viewBox="0 0 1200 1800"' in cover_page
+        spine_refs = opf_root.findall(f".//{{{OPF_NS}}}spine/{{{OPF_NS}}}itemref")
+        assert spine_refs[0].get("idref") == "bookcraft-cover-page"
+
         # Lossless mode fixes XML declaration but does NOT inject CSS or strip inline styles
         ch1 = zf.read("OEBPS/Text/ch1.xhtml").decode("utf-8")
         assert ch1.startswith('<?xml version="1.0" encoding="utf-8"?>')
@@ -121,7 +136,7 @@ def test_lossless_mode_enriches_metadata_cover_and_fixes_kindle_compat(tmp_path:
         assert "font-size: 9px" in ch1
 
 
-def test_deep_mode_injects_chinese_css_and_strips_conflicting_inline_styles(tmp_path: Path) -> None:
+def test_deep_mode_cleans_text_punctuation_styles_and_upgrades_popup_footnotes(tmp_path: Path) -> None:
     src = tmp_path / "raw.epub"
     out = tmp_path / "deep.epub"
     _make_sample_epub(src)
@@ -134,8 +149,33 @@ def test_deep_mode_injects_chinese_css_and_strips_conflicting_inline_styles(tmp_
 
     with zipfile.ZipFile(out, "r") as zf:
         assert "OEBPS/styles/bookcraft_fine.css" in zf.namelist()
-        ch1 = zf.read("OEBPS/Text/ch1.xhtml").decode("utf-8")
+        css_text = zf.read("OEBPS/styles/bookcraft_fine.css").decode("utf-8")
+        assert "Heiti SC" in css_text
+        assert "Kaiti SC" in css_text
+
+        ch1_bytes = zf.read("OEBPS/Text/ch1.xhtml")
+        ch1 = ch1_bytes.decode("utf-8")
         assert "../styles/bookcraft_fine.css" in ch1
+        # Conflicting inline styles & Word mso-* junk removed, safe margin preserved
         assert "font-size: 9px" not in ch1
         assert "color: #333" not in ch1
+        assert "mso-line-height-rule" not in ch1
         assert "margin-top: 1em" in ch1
+
+        # Leading full-width spaces stripped & punctuation normalized
+        assert "\u3000\u3000" not in ch1
+        assert "——" in ch1
+        assert "“直引号”" in ch1
+        assert "……" in ch1
+        # Redundant empty <span> unwrapped and empty spacer <p> removed
+        assert "<span>正文内容</span>" not in ch1
+        assert "<p><br" not in ch1
+
+        # EPUB3 Kindle native popup footnotes annotated
+        root = etree.fromstring(ch1_bytes)
+        epub_type_attr = f"{{{EPUB_NS}}}type"
+        noterefs = [el for el in root.iter() if el.get(epub_type_attr) == "noteref"]
+        footnotes = [el for el in root.iter() if el.get(epub_type_attr) == "footnote"]
+        assert len(noterefs) == 1
+        assert len(footnotes) == 1
+        assert footnotes[0].get("id") == "fn1"

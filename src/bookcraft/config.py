@@ -20,7 +20,7 @@ class MetadataConfig(BaseModel):
     sources: list[str] = Field(
         default_factory=lambda: ["douban", "apple", "google", "openlibrary"]
     )
-    min_cover_width: int = 600
+    min_cover_width: int = 800
     timeout_seconds: float = 15.0
     douban_cookie: str = ""
 

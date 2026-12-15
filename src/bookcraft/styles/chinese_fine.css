@@ -1,9 +1,17 @@
-/* BookCraft Chinese Fine Typography CSS (Kindle & EPUB3 friendly)
- * Intentionally avoids hardcoding body font-family/font-size so Kindle's
- * native font switcher and dark mode remain fully functional.
+/* BookCraft Chinese Fine Typography CSS v2 (Kindle & EPUB3 friendly)
+ * Inspired by Standard Ebooks & 精益制作组 best practices:
+ * - Body intentionally omits font-family & font-size so Kindle's native font
+ *   switcher, size slider, and dark mode remain 100% functional.
+ * - Headings gracefully degrade to Heiti (黑体) sans-serif.
+ * - Blockquotes / poems / epigraphs gracefully degrade to Kaiti (楷体).
  */
 
 @charset "utf-8";
+
+@page {
+    margin-top: 5pt;
+    margin-bottom: 5pt;
+}
 
 body {
     margin: 0 3%;
@@ -22,8 +30,10 @@ p {
     orphans: 2;
 }
 
-/* Headings */
+/* Headings: Heiti (黑体) hierarchy */
 h1, h2, h3, h4, h5, h6 {
+    font-family: "STHeiti", "Heiti SC", "PingFang SC", "Hiragino Sans GB",
+        "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
     text-indent: 0;
     text-align: left;
     line-height: 1.35;
@@ -34,33 +44,53 @@ h1, h2, h3, h4, h5, h6 {
 
 h1 {
     font-size: 1.5em;
-    margin: 1.6em 0 1em 0;
-    padding-bottom: 0.35em;
+    margin: 2em 0 1.2em 0;
+    padding-bottom: 0.4em;
     border-bottom: 1px solid #cccccc;
 }
 
 h2 {
     font-size: 1.25em;
-    margin: 1.4em 0 0.8em 0;
+    margin: 1.5em 0 0.85em 0;
 }
 
 h3 {
     font-size: 1.1em;
-    margin: 1.1em 0 0.6em 0;
+    margin: 1.2em 0 0.6em 0;
 }
 
-/* Blockquotes & Epigraphs */
-blockquote {
+/* Blockquotes, Epigraphs, Poems: Kaiti (楷体) hierarchy */
+blockquote, .quote, .epigraph, .poem {
+    font-family: "STKaiti", "Kaiti SC", "KaiTi", "DFKai-SB", "BiauKai",
+        "FangSong", serif;
     margin: 1em 1.2em;
     padding: 0.4em 0 0.4em 0.9em;
     border-left: 3px solid #999999;
     font-size: 0.95em;
-    line-height: 1.65;
+    line-height: 1.68;
 }
 
-blockquote p {
+blockquote p, .quote p, .epigraph p, .poem p {
     text-indent: 0;
     margin: 0.35em 0;
+}
+
+/* Footnotes (Kindle native EPUB3 popup footnotes & inline fallback) */
+sup {
+    font-size: 0.75em;
+    line-height: 0;
+    vertical-align: super;
+}
+
+sup a {
+    text-decoration: none;
+}
+
+aside[epub|type~="footnote"], .footnote, .duokan-footnote-item {
+    font-size: 0.88em;
+    line-height: 1.5;
+    text-indent: 0;
+    margin: 0.5em 0;
 }
 
 /* Responsive Images & Captions */
@@ -79,13 +109,14 @@ figure {
 }
 
 figcaption, .caption, .img-caption {
+    font-family: "STKaiti", "Kaiti SC", "KaiTi", serif;
     text-indent: 0;
     text-align: center;
     font-size: 0.88em;
     margin-top: 0.35em;
 }
 
-/* Lists & Horizontal Rules */
+/* Lists & Dividers */
 ul, ol {
     margin: 0.7em 0 0.7em 1.6em;
     padding: 0;

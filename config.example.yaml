@@ -20,7 +20,7 @@ metadata:
     - apple
     - google
     - openlibrary
-  min_cover_width: 600
+  min_cover_width: 800
   timeout_seconds: 15.0
   # 可选：豆瓣 Cookie（仅当豆瓣触发反爬时填写）
   douban_cookie: ""

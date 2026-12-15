@@ -1,17 +1,23 @@
 """Dual-mode EPUB optimizer:
-- lossless (default): enriches metadata, embeds high-res RGB JPEG cover, fixes Kindle Send-to-Kindle issues.
-- deep: additionally injects curated Chinese fine-typography CSS and cleans conflicting inline styles.
+- lossless (default): enriches metadata, embeds high-res RGB JPEG cover + SVG fullscreen cover page,
+  and fixes Kindle Send-to-Kindle compatibility issues.
+- deep: additionally performs Standard Ebooks / 精益制作组 inspired refinements:
+  * injects hierarchical Chinese fine-typography CSS (Heiti headings, Kaiti quotes, user-controlled body font)
+  * strips conflicting inline styles & Word/WPS mso-* junk
+  * cleans leading full-width spaces (prevents double-indent) and empty spacer paragraphs
+  * normalizes punctuation (curly quotes, em-dashes, ellipses)
+  * upgrades footnotes to Kindle native EPUB3 popup footnotes (epub:type="noteref" / "footnote")
 """
 
 from __future__ import annotations
 
-import io
 import posixpath
 import re
 import shutil
 import subprocess
 import tempfile
 import zipfile
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
@@ -24,18 +30,36 @@ CONTAINER_NS = "urn:oasis:names:tc:opendocument:xmlns:container"
 OPF_NS = "http://www.idpf.org/2007/opf"
 DC_NS = "http://purl.org/dc/elements/1.1/"
 XHTML_NS = "http://www.w3.org/1999/xhtml"
+EPUB_NS = "http://www.idpf.org/2007/ops"
 
 STYLES_DIR = Path(__file__).parent / "styles"
 CHINESE_FINE_CSS_PATH = STYLES_DIR / "chinese_fine.css"
 
 CONFLICTING_INLINE_PROPS = re.compile(
-    r"(?:^|;)\s*(?:font-size|line-height|color|background-color|background)\s*:[^;]*",
+    r"(?:^|;)\s*(?:font-size|line-height|color|background-color|background|mso-[a-z-]+)\s*:[^;]*",
     re.IGNORECASE,
 )
+FOOTNOTE_ID_PATTERN = re.compile(
+    r"^(?:fn|note|footnote|endnote|ftn|ref_footnote|duokan-footnote)",
+    re.IGNORECASE,
+)
+CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+STRAIGHT_DOUBLE_QUOTES_RE = re.compile(r'"([^"\n]{1,200})"')
+SKIP_TEXT_TAGS = {"pre", "code", "script", "style", "title"}
+MEDIA_TAGS = {"img", "svg", "image", "audio", "video", "canvas", "hr", "table"}
 
 
 class EpubOptimizerError(RuntimeError):
     """Raised when an EPUB cannot be read or optimized."""
+
+
+@dataclass
+class _DeepCleanStats:
+    leading_spaces_cleaned: int = 0
+    empty_paragraphs_removed: int = 0
+    punctuation_normalized: int = 0
+    empty_spans_unwrapped: int = 0
+    popup_footnotes_upgraded: int = 0
 
 
 def read_epub_metadata(epub_path: Path) -> BookMetadata:
@@ -70,7 +94,11 @@ def read_epub_metadata(epub_path: Path) -> BookMetadata:
         scheme = (
             ident.get(f"{{{OPF_NS}}}scheme", "") or ident.get("scheme", "")
         ).lower()
-        if "isbn" in scheme or "isbn" in val.lower() or re.fullmatch(r"97[89]\d{10}", re.sub(r"[^0-9]", "", val)):
+        if (
+            "isbn" in scheme
+            or "isbn" in val.lower()
+            or re.fullmatch(r"97[89]\d{10}", re.sub(r"[^0-9]", "", val))
+        ):
             isbn = re.sub(r"[^0-9Xx]", "", val)
             break
 
@@ -130,15 +158,22 @@ class EpubOptimizer:
             report.metadata_updated = meta_changed
             report.kindle_fixes.extend(kindle_meta_fixes)
 
-            # 2. Embed high-resolution cover (both EPUB2 & EPUB3 declarations)
+            # 2. Embed high-resolution cover + generate SVG fullscreen cover page
             if cover is not None and cover.image_bytes:
-                self._embed_cover(opf_root, opf_dir, cover.image_bytes)
+                self._embed_cover(
+                    opf_root,
+                    opf_dir,
+                    cover.image_bytes,
+                    width=cover.width or 1200,
+                    height=cover.height or 1800,
+                )
                 report.cover_updated = True
                 report.cover_resolution = f"{cover.width}x{cover.height}"
                 report.cover_source = cover.source
                 report.kindle_fixes.append("已按 EPUB2+EPUB3 双规范嵌入高清 RGB JPEG 封面")
+                report.kindle_fixes.append("已生成 SVG 自适应全屏高清封面页并置顶")
 
-            # 3. Fix XHTML encoding / XML declarations (prevents Kindle rejection & garbled Chinese)
+            # 3. Fix XHTML encoding / XML declarations (+ deep cleanup & popup footnotes)
             xhtml_fixes = self._fix_xhtml_documents(
                 opf_root,
                 opf_dir,
@@ -146,7 +181,7 @@ class EpubOptimizer:
             )
             report.kindle_fixes.extend(xhtml_fixes)
 
-            # 4. Inject Chinese fine-typography CSS in deep mode
+            # 4. Inject hierarchical Chinese fine-typography CSS in deep mode
             if active_mode == "deep":
                 self._inject_fine_css(opf_root, opf_dir)
                 report.css_injected = True
@@ -164,7 +199,7 @@ class EpubOptimizer:
             _repack_epub(tmp_dir, output_path)
             report.kindle_fixes.append("已按 EPUB 规范重打包（mimetype 无压缩置顶）")
 
-        # 6. Optional Calibre ebook-polish (without shrinking high-res cover images)
+        # 6. Optional Calibre ebook-polish (without compressing high-res cover images)
         if self.config.use_calibre_polish and shutil.which("ebook-polish"):
             if self._run_calibre_polish(output_path):
                 report.calibre_polished = True
@@ -211,7 +246,11 @@ class EpubOptimizer:
 
         # Kindle Send to Kindle requires valid dc:language (rejects missing or 'und')
         lang_el = meta_el.find(f"{{{DC_NS}}}language")
-        if lang_el is None or not (lang_el.text or "").strip() or (lang_el.text or "").strip().lower() in ("und", "unknown"):
+        if (
+            lang_el is None
+            or not (lang_el.text or "").strip()
+            or (lang_el.text or "").strip().lower() in ("und", "unknown")
+        ):
             _set_dc_single(meta_el, "language", self.config.default_language)
             fixes.append(f"补全缺失/无效的 dc:language 为 {self.config.default_language}")
             changed = True
@@ -229,9 +268,13 @@ class EpubOptimizer:
         opf_root: etree._Element,
         opf_dir: Path,
         cover_bytes: bytes,
+        *,
+        width: int,
+        height: int,
     ) -> None:
         meta_el = opf_root.find(f"{{{OPF_NS}}}metadata")
         manifest_el = opf_root.find(f"{{{OPF_NS}}}manifest")
+        spine_el = opf_root.find(f"{{{OPF_NS}}}spine")
         if meta_el is None or manifest_el is None:
             return
 
@@ -278,6 +321,54 @@ class EpubOptimizer:
             content=cover_id,
         )
 
+        # Generate standard SVG fullscreen cover page (ensures first page matches high-res cover)
+        cover_page_rel = "bookcraft_cover.xhtml"
+        cover_page_id = "bookcraft-cover-page"
+        cover_page_xhtml = (
+            '<?xml version="1.0" encoding="utf-8"?>\n'
+            '<!DOCTYPE html>\n'
+            '<html xmlns="http://www.w3.org/1999/xhtml" '
+            'xmlns:epub="http://www.idpf.org/2007/ops">\n'
+            "<head>\n"
+            "  <title>Cover</title>\n"
+            '  <style type="text/css">\n'
+            "    html, body { margin: 0; padding: 0; height: 100%; width: 100%; }\n"
+            "    div.cover { height: 100%; width: 100%; text-align: center; }\n"
+            "  </style>\n"
+            "</head>\n"
+            '<body epub:type="cover">\n'
+            '  <div class="cover">\n'
+            '    <svg xmlns="http://www.w3.org/2000/svg" '
+            'xmlns:xlink="http://www.w3.org/1999/xlink" '
+            'version="1.1" width="100%" height="100%" '
+            f'viewBox="0 0 {width} {height}" preserveAspectRatio="xMidYMid meet">\n'
+            f'      <image width="{width}" height="{height}" xlink:href="{cover_rel}"/>\n'
+            "    </svg>\n"
+            "  </div>\n"
+            "</body>\n"
+            "</html>\n"
+        )
+        (opf_dir / cover_page_rel).write_text(cover_page_xhtml, encoding="utf-8")
+
+        for item in list(manifest_el.findall(f"{{{OPF_NS}}}item")):
+            if item.get("id") == cover_page_id or item.get("href") == cover_page_rel:
+                manifest_el.remove(item)
+
+        etree.SubElement(
+            manifest_el,
+            f"{{{OPF_NS}}}item",
+            id=cover_page_id,
+            href=cover_page_rel,
+            **{"media-type": "application/xhtml+xml", "properties": "svg"},
+        )
+
+        if spine_el is not None:
+            for ref in list(spine_el.findall(f"{{{OPF_NS}}}itemref")):
+                if ref.get("idref") == cover_page_id:
+                    spine_el.remove(ref)
+            new_ref = etree.Element(f"{{{OPF_NS}}}itemref", idref=cover_page_id, linear="yes")
+            spine_el.insert(0, new_ref)
+
     @staticmethod
     def _fix_xhtml_documents(
         opf_root: etree._Element,
@@ -292,8 +383,11 @@ class EpubOptimizer:
 
         xml_decl_fixed = 0
         inline_styles_cleaned = 0
+        stats = _DeepCleanStats()
 
         for item in manifest_el.findall(f"{{{OPF_NS}}}item"):
+            if item.get("id") == "bookcraft-cover-page":
+                continue
             mtype = (item.get("media-type") or "").lower()
             href = item.get("href") or ""
             if mtype not in ("application/xhtml+xml", "text/html") and not href.lower().endswith(
@@ -326,10 +420,15 @@ class EpubOptimizer:
                 modified = True
 
             if deep_mode:
-                cleaned = _strip_conflicting_inline_styles(text)
-                if cleaned != text:
-                    text = cleaned
+                cleaned_styles = _strip_conflicting_inline_styles(text)
+                if cleaned_styles != text:
+                    text = cleaned_styles
                     inline_styles_cleaned += 1
+                    modified = True
+
+                deep_text, doc_changed = _deep_clean_xhtml_dom(text, stats)
+                if doc_changed:
+                    text = deep_text
                     modified = True
 
             if modified:
@@ -338,7 +437,18 @@ class EpubOptimizer:
         if xml_decl_fixed:
             fixes.append(f"修复 {xml_decl_fixed} 个章节文件的 UTF-8 XML 声明（防 Kindle 乱码/拒收）")
         if inline_styles_cleaned:
-            fixes.append(f"清理 {inline_styles_cleaned} 个章节的冲突内联字号/颜色样式")
+            fixes.append(f"清理 {inline_styles_cleaned} 个章节的冲突内联字号/颜色与 Word 冗余样式")
+        if stats.leading_spaces_cleaned or stats.empty_paragraphs_removed:
+            fixes.append(
+                f"段落清洗：去除 {stats.leading_spaces_cleaned} 处段首多余全角/半角空格，"
+                f"移除 {stats.empty_paragraphs_removed} 个空段落"
+            )
+        if stats.punctuation_normalized:
+            fixes.append(f"标点规范化：自动修正 {stats.punctuation_normalized} 处引号/破折号/省略号")
+        if stats.empty_spans_unwrapped:
+            fixes.append(f"DOM 精简：解包 {stats.empty_spans_unwrapped} 个无属性冗余 <span>")
+        if stats.popup_footnotes_upgraded:
+            fixes.append(f"脚注增强：将 {stats.popup_footnotes_upgraded} 处注释升级为 Kindle 原生 EPUB3 弹窗脚注")
         return fixes
 
     @staticmethod
@@ -365,8 +475,10 @@ class EpubOptimizer:
             **{"media-type": "text/css"},
         )
 
-        # Link the stylesheet inside every XHTML document's <head>
+        # Link the stylesheet inside every content XHTML document's <head>
         for item in manifest_el.findall(f"{{{OPF_NS}}}item"):
+            if item.get("id") == "bookcraft-cover-page":
+                continue
             mtype = (item.get("media-type") or "").lower()
             href = item.get("href") or ""
             if mtype not in ("application/xhtml+xml", "text/html") and not href.lower().endswith(
@@ -412,6 +524,223 @@ class EpubOptimizer:
         finally:
             if polished_tmp.exists():
                 polished_tmp.unlink(missing_ok=True)
+
+
+def _local_name(tag: object) -> str:
+    if not isinstance(tag, str):
+        return ""
+    if "}" in tag:
+        return tag.rsplit("}", 1)[1].lower()
+    return tag.lower()
+
+
+def _deep_clean_xhtml_dom(xhtml_text: str, stats: _DeepCleanStats) -> tuple[str, bool]:
+    """Perform safe DOM-level deep typography cleanup and EPUB3 popup footnote upgrades."""
+    parser = etree.XMLParser(recover=True, remove_blank_text=False, resolve_entities=False)
+    try:
+        root = etree.fromstring(xhtml_text.encode("utf-8"), parser=parser)
+    except Exception:
+        return xhtml_text, False
+
+    if root is None:
+        return xhtml_text, False
+
+    changed = False
+
+    # 1. Unwrap attribute-less redundant <span> elements (common in Word/WPS exports)
+    for span in list(root.iter()):
+        if _local_name(span.tag) == "span" and not span.attrib and span.getparent() is not None:
+            _unwrap_element(span)
+            stats.empty_spans_unwrapped += 1
+            changed = True
+
+    # 2. Clean leading full-width/ASCII spaces in <p> and remove empty spacer paragraphs
+    for p_el in list(root.iter()):
+        if _local_name(p_el.tag) != "p":
+            continue
+        parent = p_el.getparent()
+        if parent is None:
+            continue
+
+        # Remove empty spacer <p> (only whitespace / &nbsp; / <br/> and no media children)
+        if _is_empty_spacer_paragraph(p_el):
+            parent.remove(p_el)
+            stats.empty_paragraphs_removed += 1
+            changed = True
+            continue
+
+        # Strip leading \u3000 / spaces at the start of <p> to avoid double indent with CSS 2em
+        if p_el.text:
+            stripped_leading = p_el.text.lstrip(" \t\u3000\u00a0")
+            if stripped_leading != p_el.text:
+                p_el.text = stripped_leading
+                stats.leading_spaces_cleaned += 1
+                changed = True
+
+    # 3. Punctuation normalization on safe text nodes (skipping <pre>/<code>/<style>/<script>)
+    for el in root.iter():
+        if _is_inside_skipped_tag(el):
+            continue
+        if el.text:
+            new_text, count = _normalize_punctuation(el.text)
+            if count:
+                el.text = new_text
+                stats.punctuation_normalized += count
+                changed = True
+        if el.tail:
+            new_tail, count = _normalize_punctuation(el.tail)
+            if count:
+                el.tail = new_tail
+                stats.punctuation_normalized += count
+                changed = True
+
+    # 4. Upgrade footnotes to Kindle native EPUB3 popup footnotes (epub:type="noteref" / "footnote")
+    upgraded = _upgrade_popup_footnotes(root)
+    if upgraded:
+        stats.popup_footnotes_upgraded += upgraded
+        changed = True
+
+    if not changed:
+        return xhtml_text, False
+
+    # Ensure xmlns:epub is declared on root if we added epub:type attributes
+    if upgraded and EPUB_NS not in (root.nsmap or {}).values():
+        nsmap = dict(root.nsmap or {})
+        nsmap["epub"] = EPUB_NS
+        new_root = etree.Element(root.tag, attrib=root.attrib, nsmap=nsmap)
+        new_root.text = root.text
+        for child in list(root):
+            new_root.append(child)
+        root = new_root
+
+    serialized = etree.tostring(
+        root,
+        encoding="utf-8",
+        xml_declaration=True,
+    ).decode("utf-8")
+    return serialized, True
+
+
+def _unwrap_element(el: etree._Element) -> None:
+    parent = el.getparent()
+    if parent is None:
+        return
+    idx = parent.index(el)
+    if el.text:
+        if idx > 0:
+            prev = parent[idx - 1]
+            prev.tail = (prev.tail or "") + el.text
+        else:
+            parent.text = (parent.text or "") + el.text
+    for child in list(el):
+        el.remove(child)
+        parent.insert(idx, child)
+        idx += 1
+    if el.tail:
+        if idx > 0:
+            prev = parent[idx - 1]
+            prev.tail = (prev.tail or "") + el.tail
+        else:
+            parent.text = (parent.text or "") + el.tail
+    parent.remove(el)
+
+
+def _is_empty_spacer_paragraph(p_el: etree._Element) -> bool:
+    for desc in p_el.iter():
+        if desc is p_el:
+            continue
+        lname = _local_name(desc.tag)
+        if lname in MEDIA_TAGS:
+            return False
+        if lname != "br" and (desc.text or "").strip(" \t\r\n\u3000\u00a0"):
+            return False
+        if (desc.tail or "").strip(" \t\r\n\u3000\u00a0"):
+            return False
+    return not (p_el.text or "").strip(" \t\r\n\u3000\u00a0")
+
+
+def _is_inside_skipped_tag(el: etree._Element) -> bool:
+    cur: etree._Element | None = el
+    while cur is not None:
+        if _local_name(cur.tag) in SKIP_TEXT_TAGS:
+            return True
+        cur = cur.getparent()
+    return False
+
+
+def _normalize_punctuation(text: str) -> tuple[str, int]:
+    """Normalize ellipses, em-dashes, and balanced straight double quotes."""
+    count = 0
+    is_cjk = bool(CJK_RE.search(text))
+    result = text
+
+    # Ellipses: 3+ consecutive dots (avoid breaking decimal numbers)
+    ellipsis_repl = "……" if is_cjk else "…"
+    result, n = re.subn(r"(?<!\.)\.{3,}(?!\.)", ellipsis_repl, result)
+    count += n
+
+    # Em-dashes: -- or --- (not inside longer ascii art lines)
+    dash_repl = "——" if is_cjk else "—"
+    result, n = re.subn(r"(?<!-)-{2,3}(?!-)", dash_repl, result)
+    count += n
+
+    # Balanced straight double quotes -> curly quotes
+    result, n = STRAIGHT_DOUBLE_QUOTES_RE.subn(r"“\1”", result)
+    count += n
+
+    return result, count
+
+
+def _upgrade_popup_footnotes(root: etree._Element) -> int:
+    """Annotate standard anchor footnotes with EPUB3 epub:type='noteref' and 'footnote'."""
+    id_map: dict[str, etree._Element] = {}
+    for el in root.iter():
+        el_id = el.get("id")
+        if el_id:
+            id_map[el_id] = el
+
+    epub_type_attr = f"{{{EPUB_NS}}}type"
+    upgraded = 0
+
+    for a_el in root.iter():
+        if _local_name(a_el.tag) != "a":
+            continue
+        href = (a_el.get("href") or "").strip()
+        if not href.startswith("#") or len(href) <= 1:
+            continue
+        target_id = href[1:]
+        target_el = id_map.get(target_id)
+        if target_el is None:
+            continue
+
+        parent = a_el.getparent()
+        in_sup = parent is not None and _local_name(parent.tag) == "sup"
+        cls = (a_el.get("class") or "").lower()
+        looks_like_fn = (
+            in_sup
+            or "note" in cls
+            or "fn" in cls
+            or bool(FOOTNOTE_ID_PATTERN.match(target_id))
+        )
+        if not looks_like_fn:
+            continue
+
+        # Mark reference link as noteref
+        if a_el.get(epub_type_attr) != "noteref":
+            a_el.set(epub_type_attr, "noteref")
+
+        # Mark target block element (aside/li/p/div) as footnote
+        fn_container = target_el
+        if _local_name(fn_container.tag) in ("a", "span", "sup") and fn_container.getparent() is not None:
+            parent_block = fn_container.getparent()
+            if _local_name(parent_block.tag) in ("aside", "li", "p", "div"):
+                fn_container = parent_block
+
+        if fn_container.get(epub_type_attr) != "footnote":
+            fn_container.set(epub_type_attr, "footnote")
+            upgraded += 1
+
+    return upgraded
 
 
 def _find_opf_path(zf: zipfile.ZipFile) -> str:

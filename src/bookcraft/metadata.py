@@ -30,7 +30,32 @@ def _contains_cjk(text: str) -> bool:
 
 
 def _clean_isbn(raw: str) -> str:
-    return re.sub(r"[^0-9Xx]", "", raw or "")
+    return re.sub(r"[^0-9Xx]", "", raw or "").upper()
+
+
+def isbn13_to_isbn10(isbn: str) -> str:
+    """Convert a 978-prefixed ISBN-13 to ISBN-10 (or return valid ISBN-10 as-is)."""
+    cleaned = _clean_isbn(isbn)
+    if len(cleaned) == 10:
+        return cleaned
+    if len(cleaned) == 13 and cleaned.startswith("978") and cleaned[:12].isdigit():
+        core = cleaned[3:12]
+        total = sum(int(ch) * (10 - idx) for idx, ch in enumerate(core))
+        rem = (11 - (total % 11)) % 11
+        check = "X" if rem == 10 else str(rem)
+        return core + check
+    return ""
+
+
+def amazon_cover_urls_from_isbn(isbn: str) -> list[str]:
+    """Generate high-resolution Amazon cover image URLs from an ISBN-10/ISBN-13."""
+    isbn10 = isbn13_to_isbn10(isbn)
+    if not isbn10:
+        return []
+    return [
+        f"https://images-na.ssl-images-amazon.com/images/P/{isbn10}.01.MAIN._SCRM_.jpg",
+        f"https://m.media-amazon.com/images/P/{isbn10}.01._SCLZZZZZZZ_.jpg",
+    ]
 
 
 class MetadataFetcher:
@@ -84,6 +109,11 @@ class MetadataFetcher:
                     cover_urls.append((source, meta.cover_url))
 
         merged = self._merge_metadata(results, fallback_title=title, fallback_author=author)
+        resolved_isbn = clean_isbn or merged.isbn
+        if resolved_isbn:
+            for amz_url in amazon_cover_urls_from_isbn(resolved_isbn):
+                cover_urls.append(("amazon", amz_url))
+
         dedup_covers = list(dict.fromkeys(url for _, url in cover_urls))
         return merged, dedup_covers
 
@@ -405,6 +435,8 @@ def _infer_source_from_url(url: str) -> str:
         return "douban"
     if "mzstatic.com" in lower or "apple.com" in lower:
         return "apple"
+    if "amazon.com" in lower or "media-amazon.com" in lower:
+        return "amazon"
     if "google" in lower:
         return "google"
     if "openlibrary" in lower:
