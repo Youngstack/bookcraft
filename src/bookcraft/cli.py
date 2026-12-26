@@ -160,23 +160,30 @@ def optimize(
 
 @kindle_app.command("login")
 def kindle_login(
+    no_browser: bool = typer.Option(False, "--no-browser", help="不自动打开浏览器，仅打印登录链接"),
     config: Optional[Path] = typer.Option(None, "--config", "-c", help="自定义 config.yaml 路径"),
 ) -> None:
     """通过亚马逊 OAuth 登录原生 Send to Kindle（不保存密码，不走邮箱）。"""
+    import webbrowser
+
     cfg = _get_config(config)
     sender = KindleSender(cfg)
     oauth, signin_url = sender.start_oauth()
 
+    if not no_browser:
+        webbrowser.open(signin_url)
+
     console.print(
         Panel(
-            f"[bold]步骤 1：[/bold]在浏览器中打开以下亚马逊登录链接：\n\n[cyan]{signin_url}[/cyan]\n\n"
-            "[bold]步骤 2：[/bold]完成亚马逊账号登录（含两步验证）后，浏览器会跳转到一个以 "
-            "`https://www.amazon.com/gp/sendtokindle...` 开头的页面。\n"
-            "[bold]步骤 3：[/bold]复制浏览器地址栏中的**完整跳转 URL** 并粘贴到下方。",
+            "[bold]步骤 1：[/bold]已在默认浏览器中尝试打开亚马逊登录页（如未自动打开，请复制下方完整链接到浏览器）。\n"
+            "[bold]步骤 2：[/bold]完成亚马逊账号登录（含两步验证）。\n"
+            "[bold]步骤 3：[/bold]登录后页面可能会跳转到亚马逊的 [yellow]Looking for Something? (404)[/yellow] 页面——这是[bold green]正常现象[/bold green]！\n"
+            "         只要浏览器地址栏里包含 [cyan]openid.oa2.authorization_code=[/cyan]，直接复制地址栏中的[bold]完整 URL[/bold] 粘贴到下方即可。",
             title="Amazon Send to Kindle OAuth 授权",
             border_style="blue",
         )
     )
+    print(f"\n{signin_url}\n")
 
     redirect_url = Prompt.ask("请粘贴跳转后的完整 URL")
     try:
