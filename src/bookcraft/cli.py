@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shutil
+import tempfile
 from pathlib import Path
 from typing import Literal, Optional
 
@@ -18,6 +19,7 @@ from bookcraft.epub_optimizer import EpubOptimizer, EpubOptimizerError, read_epu
 from bookcraft.kindle import KindleError, KindleSender
 from bookcraft.metadata import MetadataFetcher
 from bookcraft.models import BookMetadata
+from bookcraft.txt_to_epub import convert_txt_to_epub
 from bookcraft.zlib_client import ZlibClient, ZlibError
 
 app = typer.Typer(
@@ -129,20 +131,23 @@ def download(
 
 @app.command()
 def optimize(
-    input_file: Path = typer.Argument(..., exists=True, readable=True, help="待优化的 EPUB 文件路径"),
+    input_file: Path = typer.Argument(..., exists=True, readable=True, help="待优化的 EPUB 或 TXT 文件路径"),
     output: Optional[Path] = typer.Option(None, "--output", "-o", help="输出文件路径（默认写入成品书库目录）"),
-    deep: bool = typer.Option(False, "--deep", help="开启深度中文精排模式（注入精排 CSS 并清理冲突内联样式）"),
+    deep: bool = typer.Option(False, "--deep", help="开启深度中文精排模式（TXT 输入将自动开启）"),
     title: Optional[str] = typer.Option(None, "--title", "-t", help="手动指定书名"),
     author: Optional[str] = typer.Option(None, "--author", "-a", help="手动指定作者"),
     isbn: Optional[str] = typer.Option(None, "--isbn", help="手动指定 ISBN 用于精准抓取"),
     cover_url: Optional[str] = typer.Option(None, "--cover-url", help="手动指定高清封面图片 URL"),
     cover_file: Optional[Path] = typer.Option(None, "--cover-file", help="手动指定本地高清封面图片"),
     no_fetch: bool = typer.Option(False, "--no-fetch", help="跳过联网抓取元数据和封面"),
+    send: bool = typer.Option(False, "--send", help="优化完成后直接通过原生 Send to Kindle 推送"),
+    device: Optional[list[str]] = typer.Option(None, "--device", "-d", help="指定推送设备序列号"),
     config: Optional[Path] = typer.Option(None, "--config", "-c", help="自定义 config.yaml 路径"),
 ) -> None:
-    """优化 EPUB：补全书籍信息、替换高清封面、修复 Kindle 兼容性，支持无损/深度双模式。"""
+    """优化 EPUB 或 TXT（自动分章转 EPUB）：补全信息、替换高清封面、精排版，并可选直推 Kindle。"""
     cfg = _get_config(config)
-    mode: Literal["lossless", "deep"] = "deep" if deep else cfg.optimizer.default_mode
+    is_txt = input_file.suffix.lower() == ".txt"
+    mode: Literal["lossless", "deep"] = "deep" if (deep or is_txt) else cfg.optimizer.default_mode
     out_path = _run_optimize_flow(
         cfg=cfg,
         input_file=input_file,
@@ -156,6 +161,16 @@ def optimize(
         no_fetch=no_fetch,
     )
     console.print(f"[bold green]输出文件：[/bold green]{out_path}")
+
+    if send:
+        sender = KindleSender(cfg)
+        try:
+            with console.status("正在通过原生 Send to Kindle 直传推送..."):
+                res = sender.send_book(out_path, target_devices=device)
+        except KindleError as exc:
+            console.print(f"[red]推送失败：[/red]{exc}")
+            raise typer.Exit(1)
+        console.print(f"[bold green]推送成功！[/bold green]Amazon SKU: {res.sku}")
 
 
 @kindle_app.command("login")
@@ -360,85 +375,106 @@ def _run_optimize_flow(
     cover_file: Optional[Path],
     no_fetch: bool,
 ) -> Path:
-    try:
-        existing_meta = read_epub_metadata(input_file)
-    except EpubOptimizerError as exc:
-        console.print(f"[red]读取 EPUB 失败：[/red]{exc}")
-        raise typer.Exit(1)
+    working_epub = input_file
+    tmp_dir_obj: tempfile.TemporaryDirectory[str] | None = None
 
-    search_title = title or existing_meta.title or input_file.stem
-    search_author = author or existing_meta.author_display
-    search_isbn = isbn or existing_meta.isbn
-
-    fetcher = MetadataFetcher(cfg.metadata)
-    merged_meta: BookMetadata = existing_meta.model_copy(deep=True)
-    candidate_cover_urls: list[str] = []
-    if cover_url:
-        candidate_cover_urls.append(cover_url)
-
-    if not no_fetch:
-        with console.status(f"正在多源抓取《{search_title}》的书籍信息与高清封面..."):
-            online_meta, fetched_covers = fetcher.fetch_metadata(
-                search_title,
-                author=search_author,
-                isbn=search_isbn,
-            )
-            candidate_cover_urls.extend(fetched_covers)
-            # Merge online metadata while preserving explicit user overrides
-            for field in ("title", "publisher", "published_date", "language", "isbn", "description"):
-                val = getattr(online_meta, field)
-                if val and not getattr(merged_meta, field):
-                    setattr(merged_meta, field, val)
-            if online_meta.authors and not merged_meta.authors:
-                merged_meta.authors = online_meta.authors
-            if online_meta.tags and not merged_meta.tags:
-                merged_meta.tags = online_meta.tags
-
-    if title:
-        merged_meta.title = title
-    if author:
-        merged_meta.authors = [a.strip() for a in author.split(",") if a.strip()]
-    if isbn:
-        merged_meta.isbn = isbn
-
-    best_cover = None
-    if cover_file or candidate_cover_urls:
-        with console.status("正在比对并下载最高分辨率封面..."):
-            best_cover = fetcher.fetch_best_cover(
-                candidate_cover_urls,
-                local_cover_path=cover_file,
-            )
-
-    safe_name = _sanitize_filename(merged_meta.title or input_file.stem)
-    target_out = output_path or (cfg.resolved_output_dir() / f"{safe_name}.epub")
-
-    optimizer = EpubOptimizer(cfg.optimizer)
-    try:
-        with console.status(f"正在执行 EPUB 优化（模式: {mode}）..."):
-            report = optimizer.optimize(
+    if input_file.suffix.lower() == ".txt":
+        tmp_dir_obj = tempfile.TemporaryDirectory(prefix="bookcraft_txt_")
+        tmp_epub = Path(tmp_dir_obj.name) / f"{input_file.stem}.epub"
+        with console.status(f"正在将 TXT 自动分章并封装为 EPUB：{input_file.name}..."):
+            conv = convert_txt_to_epub(
                 input_file,
-                target_out,
-                mode=mode,
-                metadata=merged_meta,
-                cover=best_cover,
+                tmp_epub,
+                title=title,
+                author=author or "",
+                language=cfg.optimizer.default_language,
             )
-    except EpubOptimizerError as exc:
-        console.print(f"[red]优化失败：[/red]{exc}")
-        raise typer.Exit(1)
+        console.print(f"[green]TXT 自动分章完成：[/green]共识别 [bold]{conv.chapter_count}[/bold] 章")
+        working_epub = conv.epub_path
 
-    lines = [
-        f"[bold]模式：[/bold]{'深度中文精排 (deep)' if report.mode == 'deep' else '无损优化 (lossless)'}",
-        f"[bold]书名 / 作者：[/bold]{merged_meta.title or '-'} / {merged_meta.author_display or '-'}",
-        f"[bold]高清封面：[/bold]{f'{report.cover_resolution} ({report.cover_source})' if report.cover_updated else '保留原封面'}",
-        f"[bold]中文精排 CSS：[/bold]{'已注入' if report.css_injected else '未启用（无损模式）'}",
-        f"[bold]Calibre 润色：[/bold]{'已执行' if report.calibre_polished else '跳过'}",
-    ]
-    if report.kindle_fixes:
-        lines.append("[bold]Kindle 兼容修复：[/bold]")
-        lines.extend(f"  • {fix}" for fix in report.kindle_fixes)
+    try:
+        try:
+            existing_meta = read_epub_metadata(working_epub)
+        except EpubOptimizerError as exc:
+            console.print(f"[red]读取 EPUB 失败：[/red]{exc}")
+            raise typer.Exit(1)
 
-    console.print(Panel("\n".join(lines), title="EPUB 优化报告", border_style="cyan"))
-    return report.output_path
+        search_title = title or existing_meta.title or input_file.stem
+        search_author = author or existing_meta.author_display
+        search_isbn = isbn or existing_meta.isbn
+
+        fetcher = MetadataFetcher(cfg.metadata)
+        merged_meta: BookMetadata = existing_meta.model_copy(deep=True)
+        candidate_cover_urls: list[str] = []
+        if cover_url:
+            candidate_cover_urls.append(cover_url)
+
+        if not no_fetch:
+            with console.status(f"正在多源抓取《{search_title}》的书籍信息与高清封面..."):
+                online_meta, fetched_covers = fetcher.fetch_metadata(
+                    search_title,
+                    author=search_author,
+                    isbn=search_isbn,
+                )
+                candidate_cover_urls.extend(fetched_covers)
+                # Merge online metadata while preserving explicit user overrides
+                for field in ("title", "publisher", "published_date", "language", "isbn", "description"):
+                    val = getattr(online_meta, field)
+                    if val and not getattr(merged_meta, field):
+                        setattr(merged_meta, field, val)
+                if online_meta.authors and not merged_meta.authors:
+                    merged_meta.authors = online_meta.authors
+                if online_meta.tags and not merged_meta.tags:
+                    merged_meta.tags = online_meta.tags
+
+        if title:
+            merged_meta.title = title
+        if author:
+            merged_meta.authors = [a.strip() for a in author.split(",") if a.strip()]
+        if isbn:
+            merged_meta.isbn = isbn
+
+        best_cover = None
+        if cover_file or candidate_cover_urls:
+            with console.status("正在比对并下载最高分辨率封面..."):
+                best_cover = fetcher.fetch_best_cover(
+                    candidate_cover_urls,
+                    local_cover_path=cover_file,
+                )
+
+        safe_name = _sanitize_filename(merged_meta.title or input_file.stem)
+        target_out = output_path or (cfg.resolved_output_dir() / f"{safe_name}.epub")
+
+        optimizer = EpubOptimizer(cfg.optimizer)
+        try:
+            with console.status(f"正在执行 EPUB 优化（模式: {mode}）..."):
+                report = optimizer.optimize(
+                    working_epub,
+                    target_out,
+                    mode=mode,
+                    metadata=merged_meta,
+                    cover=best_cover,
+                )
+        except EpubOptimizerError as exc:
+            console.print(f"[red]优化失败：[/red]{exc}")
+            raise typer.Exit(1)
+
+        lines = [
+            f"[bold]模式：[/bold]{'深度中文精排 (deep)' if report.mode == 'deep' else '无损优化 (lossless)'}",
+            f"[bold]书名 / 作者：[/bold]{merged_meta.title or '-'} / {merged_meta.author_display or '-'}",
+            f"[bold]高清封面：[/bold]{f'{report.cover_resolution} ({report.cover_source})' if report.cover_updated else '保留原封面'}",
+            f"[bold]中文精排 CSS：[/bold]{'已注入' if report.css_injected else '未启用（无损模式）'}",
+            f"[bold]Calibre 润色：[/bold]{'已执行' if report.calibre_polished else '跳过'}",
+        ]
+        if report.kindle_fixes:
+            lines.append("[bold]Kindle 兼容修复：[/bold]")
+            lines.extend(f"  • {fix}" for fix in report.kindle_fixes)
+
+        console.print(Panel("\n".join(lines), title="EPUB 优化报告", border_style="cyan"))
+        return report.output_path
+    finally:
+        if tmp_dir_obj is not None:
+            tmp_dir_obj.cleanup()
 
 
 def _render_candidates_table(results, query: str) -> None:
